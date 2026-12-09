@@ -31,6 +31,24 @@ export const appRouter = createRouter({
       .input(z.object({ playerId: playerIdSchema }))
       .mutation(({ input }) => game.startGame(input.playerId)),
 
+    setPlaylist: publicQuery
+      .input(z.object({ playerId: playerIdSchema, url: z.string().trim().min(1).max(300) }))
+      .mutation(({ input }) => game.setPlaylist(input.playerId, input.url)),
+
+    clearPlaylist: publicQuery
+      .input(z.object({ playerId: playerIdSchema }))
+      .mutation(({ input }) => game.clearPlaylist(input.playerId)),
+
+    suggest: publicQuery
+      .input(
+        z.object({
+          playerId: playerIdSchema,
+          field: z.enum(["title", "artist"]),
+          q: z.string().trim().min(2).max(60),
+        }),
+      )
+      .query(({ input }) => game.suggest(input.playerId, input.field, input.q)),
+
     guess: publicQuery
       .input(
         z.object({

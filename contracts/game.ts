@@ -3,10 +3,28 @@
 export const WIN_SCORE = 5;
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 8;
-export const STEAL_WINDOW_MS = 20_000;
+export const STEAL_WINDOW_MS = 25_000;
 export const REVEAL_MS = 9_000;
 export const NO_SCORE_REVEAL_MS = 6_000;
 export const CODE_LENGTH = 4;
+/** Pause before the very first song so everybody can tap "enable sound". */
+export const GET_READY_MS = 8_000;
+/** Music phase of a round (YouTube plays the full track; the 30s iTunes fallback loops). */
+export const MUSIC_MS = 50_000;
+/** The track starts at this fraction of its length (skips intros). */
+export const MUSIC_START_FRACTION = 0.1;
+/** Time to answer after the music phase ended; when it hits zero the turn is passed. */
+export const GUESS_COUNTDOWN_MS = 10_000;
+/** Steal window that opens when the answer countdown ran out. */
+export const AUTO_STEAL_MS = 5_000;
+/** Steal window that opens after a pass or a wrong answer. */
+export const PASS_STEAL_MS = 10_000;
+export const MUSIC_FADE_MS = 2_500;
+export const MUSIC_VOLUME = 0.2;
+/** Volume used after the fade, during the countdown. */
+export const QUIET_VOLUME = 0.1;
+/** Minimum number of playable (matched) songs a custom playlist needs before the host can start. */
+export const MIN_PLAYLIST_TRACKS = 10;
 
 export type Tolerance = "close" | "before" | "after";
 
@@ -23,6 +41,8 @@ export interface TrackInfo {
   year: number;
   coverUrl: string;
   previewUrl: string;
+  /** YouTube video the track came from (custom playlists only). */
+  videoId?: string;
 }
 
 export interface PlayerView {
@@ -42,6 +62,18 @@ export interface RoundView {
   stealHolderId: string | null;
   stealEndsAt: number | null;
   revealEndsAt: number | null;
+  /** Set only before the first song: previewUrl stays null until this time. */
+  startsAt: number | null;
+  /** End of the music phase (constant for the round). */
+  musicEndsAt: number | null;
+  /** End of the open steal window (phase "passed" only). */
+  passedEndsAt: number | null;
+  /** Server clock, lets the client correct its own clock offset. */
+  serverNow: number;
+  /** YouTube video to play (null = use previewUrl). Hidden until the music may start. */
+  videoId: string | null;
+  /** End of the answer countdown (only while the turn is open, null otherwise). */
+  guessEndsAt: number | null;
   /** Playable by everyone while the round is live (no metadata leaked). */
   previewUrl: string | null;
   /** Full metadata, only present once the song has been revealed. */
@@ -54,11 +86,32 @@ export interface RoundView {
   youCanSteal: boolean;
 }
 
+export type PlaylistStatus = "loading" | "ready" | "error";
+
+export interface PlaylistItemView {
+  title: string;
+  artist: string;
+  /** Album cover, null while still being looked up or when no match exists. */
+  coverUrl: string | null;
+  state: "pending" | "matched" | "missing";
+}
+
+export interface PlaylistView {
+  url: string;
+  status: PlaylistStatus;
+  error: string | null;
+  total: number;
+  matched: number;
+  items: PlaylistItemView[];
+}
+
 export interface RoomView {
   code: string;
   status: RoomStatus;
   players: PlayerView[];
   round: RoundView | null;
+  /** Custom YouTube playlist chosen in the lobby (null = built-in catalog). */
+  playlist: PlaylistView | null;
   winner: { id: string; name: string; score: number } | null;
   winReason: WinReason | null;
   /** Set when the room exists but the asking player is not a member. */

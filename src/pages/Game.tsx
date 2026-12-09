@@ -2,27 +2,22 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate, useParams } from "react-router";
 import { trpc } from "@/providers/trpc";
 import { clearSession, loadSession } from "@/lib/session";
-import { WIN_SCORE, type Tolerance } from "@contracts/game";
+import {
+  GUESS_COUNTDOWN_MS,
+  MUSIC_FADE_MS,
+  MUSIC_START_FRACTION,
+  MUSIC_VOLUME,
+  QUIET_VOLUME,
+  WIN_SCORE,
+  type Tolerance,
+} from "@contracts/game";
 import Equalizer from "@/components/Equalizer";
 import AmbientLights from "@/components/AmbientLights";
 import { extractCoverColors } from "@/game/coverColors";
+import { createYouTubePlayer, type YtController } from "@/game/youtubePlayer";
 
-const AVATAR_GRADIENTS = [
-  "from-sky-400 to-blue-600",
-  "from-orange-300 to-amber-500",
-  "from-zinc-200 to-zinc-400",
-  "from-fuchsia-400 to-purple-600",
-  "from-lime-300 to-green-500",
-  "from-rose-400 to-red-600",
-  "from-cyan-300 to-teal-500",
-  "from-yellow-300 to-orange-500",
-];
-
-function avatarGradient(id: string) {
-  let h = 0;
-  for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-  return AVATAR_GRADIENTS[h % AVATAR_GRADIENTS.length];
-}
+// Tiny silent clip: playing it inside a tap unlocks the audio element for later rounds.
+const SILENT_WAV = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
 
 const TOLERANCE_OPTIONS: { value: Tolerance; label: string }[] = [
   { value: "close", label: "in 5 years" },
@@ -46,10 +41,14 @@ export default function Game() {
     flashKey: 0,
   });
   const [soundBlocked, setSoundBlocked] = useState(false);
+  const [unlocked, setUnlocked] = useState(false);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const playedRoundRef = useRef(-1);
   const revealedRoundRef = useRef(-1);
+  const ytRef = useRef<YtController | null>(null);
+  const volumeRef = useRef(MUSIC_VOLUME);
+  const clockOffsetRef = useRef(0);
 
   const state = trpc.game.state.useQuery(
     { code, playerId: session?.playerId ?? "" },
@@ -64,9 +63,14 @@ export default function Game() {
   const room = state.data;
   const round = room && !("notFound" in room && room.notFound) ? room.round : null;
 
+  // keep our clock in sync with the server so countdowns match on every device
+  useEffect(() => {
+    if (round?.serverNow) clockOffsetRef.current = round.serverNow - Date.now();
+  }, [round?.serverNow]);
+
   // server countdowns tick
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 500);
+    const t = setInterval(() => setNow(Date.now() + clockOffsetRef.current), 500);
     return () => clearInterval(t);
   }, []);
 
@@ -75,10 +79,14 @@ export default function Game() {
     const audio = new Audio();
     audio.preload = "auto";
     audioRef.current = audio;
+    const yt = createYouTubePlayer();
+    ytRef.current = yt;
     return () => {
       audio.pause();
       audio.src = "";
       audioRef.current = null;
+      yt.destroy();
+      ytRef.current = null;
     };
   }, []);
 
@@ -88,36 +96,86 @@ export default function Game() {
     audio.play().catch(() => setSoundBlocked(true));
   };
 
-  // start the preview when a new live round begins; replay from the top on reveal
+  const applyVolume = (v: number) => {
+    volumeRef.current = v;
+    if (audioRef.current) audioRef.current.volume = v;
+    ytRef.current?.setVolume(v);
+  };
+
+  const playPreview = (r: { previewUrl: string | null }) => {
+    const audio = audioRef.current;
+    if (!audio || !r.previewUrl) return;
+    audio.src = r.previewUrl;
+    audio.loop = true; // the clip is ~30s, loop it to fill the music phase
+    audio.volume = volumeRef.current;
+    audio.currentTime = 0;
+    tryPlay();
+  };
+
+  // YouTube first (full track from 10%), the iTunes preview is the fallback
+  const startClip = (r: { number: number; previewUrl: string | null; videoId: string | null }) => {
+    playedRoundRef.current = r.number;
+    applyVolume(MUSIC_VOLUME);
+    ytRef.current?.stop();
+    audioRef.current?.pause();
+    if (r.videoId && ytRef.current) {
+      ytRef.current.play(r.videoId, MUSIC_START_FRACTION, MUSIC_VOLUME, () => playPreview(r));
+    } else {
+      playPreview(r);
+    }
+  };
+
+  // start the music when a new live round begins; replay from the top on reveal
   useEffect(() => {
     if (!round || room?.status !== "playing") return;
-    if (round.phase !== "revealed" && round.previewUrl && playedRoundRef.current !== round.number) {
-      playedRoundRef.current = round.number;
-      const audio = audioRef.current;
-      if (audio) {
-        audio.src = round.previewUrl;
-        audio.currentTime = 0;
-        tryPlay();
-      }
+    if (
+      round.phase !== "revealed" &&
+      (round.previewUrl || round.videoId) &&
+      playedRoundRef.current !== round.number
+    ) {
+      startClip(round);
       setSoundBlocked(false);
     }
     if (round.phase === "revealed" && revealedRoundRef.current !== round.number) {
       revealedRoundRef.current = round.number;
+      applyVolume(MUSIC_VOLUME);
+      const yt = ytRef.current;
       const audio = audioRef.current;
-      if (audio && audio.src) {
+      if (yt && yt.isActive()) {
+        yt.ensurePlaying();
+      } else if (audio && audio.src) {
+        audio.loop = false;
         audio.currentTime = 0;
         tryPlay();
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [round?.number, round?.phase]);
+  }, [round?.number, round?.phase, round?.previewUrl]);
 
   // stop music when the game is over
   useEffect(() => {
-    if (room?.status === "finished" && audioRef.current) {
-      audioRef.current.pause();
+    if (room?.status === "finished") {
+      audioRef.current?.pause();
+      ytRef.current?.stop();
     }
   }, [room?.status]);
+
+  // fade out when the music phase ends, then keep the music quiet during the countdown
+  useEffect(() => {
+    if (room?.status !== "playing" || !round || round.phase === "revealed" || !round.musicEndsAt) return;
+    const endsAt = round.musicEndsAt;
+    const t = setInterval(() => {
+      const left = endsAt - (Date.now() + clockOffsetRef.current);
+      let v = MUSIC_VOLUME;
+      if (left <= 0) v = QUIET_VOLUME;
+      else if (left < MUSIC_FADE_MS) {
+        v = QUIET_VOLUME + (left / MUSIC_FADE_MS) * (MUSIC_VOLUME - QUIET_VOLUME);
+      }
+      applyVolume(v);
+    }, 100);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room?.status, round?.number, round?.phase, round?.musicEndsAt]);
 
   // ambient lights take the cover's colors on reveal, reset on the next round
   useEffect(() => {
@@ -157,14 +215,6 @@ export default function Game() {
     [room?.players, round?.stealHolderId],
   );
 
-  const resetForm = () => {
-    setTitle("");
-    setArtist("");
-    setYear("");
-    setTolerance("close");
-    setFormError(null);
-  };
-
   const refresh = () => utils.game.state.invalidate();
 
   const handleGuess = async (e: FormEvent) => {
@@ -176,14 +226,17 @@ export default function Game() {
       return;
     }
     try {
-      const res = await guessMut.mutateAsync({
+      await guessMut.mutateAsync({
         playerId: session.playerId,
         title: title.trim(),
         artist: artist.trim(),
         year: year.trim(),
         tolerance,
       });
-      if (res.correct) resetForm();
+      setTitle("");
+      setArtist("");
+      setYear("");
+      setFormError(null);
       await refresh();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : "Guess failed");
@@ -207,6 +260,15 @@ export default function Game() {
       await refresh();
     } catch {
       /* someone else was quicker */
+    }
+  };
+
+  const fetchSuggest = async (field: "title" | "artist", q: string): Promise<string[]> => {
+    if (!session) return [];
+    try {
+      return await utils.game.suggest.fetch({ playerId: session.playerId, field, q });
+    } catch {
+      return [];
     }
   };
 
@@ -266,6 +328,38 @@ export default function Game() {
   const playing = room.status === "playing";
   const phase = round?.phase;
   const revealed = phase === "revealed" ? round?.revealed ?? null : null;
+  const startsIn = round?.startsAt ? Math.max(0, Math.ceil((round.startsAt - now) / 1000)) : 0;
+  const guessEndsAt = round?.guessEndsAt ?? null;
+  const inCountdown =
+    phase === "playing" && guessEndsAt !== null && now >= guessEndsAt - GUESS_COUNTDOWN_MS;
+  const guessSecondsLeft = guessEndsAt ? Math.max(0, Math.ceil((guessEndsAt - now) / 1000)) : 0;
+  const passedSecondsLeft =
+    round?.passedEndsAt && phase === "passed"
+      ? Math.max(0, Math.ceil((round.passedEndsAt - now) / 1000))
+      : null;
+  const centerCountdown = inCountdown
+    ? { n: guessSecondsLeft, label: "Time to answer" }
+    : passedSecondsLeft !== null
+      ? { n: passedSecondsLeft, label: "Steal it" }
+      : null;
+  const showIntro = playing && !!round && (!unlocked || startsIn > 0);
+
+  const unlockAudio = () => {
+    setUnlocked(true);
+    setSoundBlocked(false);
+    const a = audioRef.current;
+    const clip =
+      round && round.phase !== "revealed" && (round.previewUrl || round.videoId) ? round : null;
+    // a silent tap-time play unlocks the audio element (needed for the fallback and later rounds)
+    if (a && !(clip && !clip.videoId)) {
+      a.src = SILENT_WAV;
+      a.play().then(() => a.pause()).catch(() => {});
+    }
+    if (clip) startClip(clip);
+  };
+
+  const activeId = phase === "steal" ? round?.stealHolderId : round?.guesserId;
+  const activePlayer = room.players.find((p) => p.id === activeId) ?? null;
   const musicOn =
     playing && !!round?.previewUrl && (phase === "playing" || phase === "passed" || phase === "steal" || phase === "revealed") && !soundBlocked;
 
@@ -299,35 +393,26 @@ export default function Game() {
       {/* players */}
       <aside className="absolute top-20 right-4 z-10 flex flex-col gap-3 md:top-24 md:right-8">
         {room.players.map((p) => (
-          <div key={p.id} className="flex items-center gap-2.5 md:gap-3">
-            <div className="flex gap-1">
-              {[0, 1, 2].map((i) =>
-                p.covers[i] ? (
-                  <img
-                    key={i}
-                    src={p.covers[i]}
-                    alt=""
-                    className="h-9 w-9 rounded-lg object-cover md:h-11 md:w-11"
-                  />
-                ) : (
-                  <span
-                    key={i}
-                    className={`flex h-9 w-9 items-center justify-center rounded-lg bg-gradient-to-br text-sm font-black text-white/80 md:h-11 md:w-11 ${avatarGradient(p.id + i)}`}
-                  >
-                    {i === 0 ? p.name.charAt(0).toUpperCase() : ""}
-                  </span>
-                ),
-              )}
+          <div key={p.id} className="flex min-h-9 items-center justify-end gap-3 md:min-h-11">
+            <div className="flex flex-row-reverse gap-1">
+              {p.covers.map((c, i) => (
+                <img
+                  key={i}
+                  src={c}
+                  alt=""
+                  className="h-9 w-9 rounded-lg object-cover md:h-11 md:w-11"
+                />
+              ))}
             </div>
             <span
-              className={`text-sm font-extrabold whitespace-nowrap md:text-base ${
+              className={`flex w-28 shrink-0 items-center gap-1.5 text-sm font-extrabold md:w-36 md:text-base ${
                 p.isGuesser ? "text-white" : "text-white/70"
               }`}
             >
-              {p.name}
-              <span className="ml-1.5 text-[10px] font-black text-white/35">{p.score}</span>
+              <span className="truncate">{p.name}</span>
+              <span className="text-[10px] font-black text-white/35">{p.score}</span>
               {p.isGuesser && playing && (
-                <span className="ml-1.5 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-white align-middle" />
+                <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-white" />
               )}
             </span>
           </div>
@@ -377,8 +462,13 @@ export default function Game() {
           ) : (
             <>
               <Equalizer playing={musicOn} />
+              {centerCountdown && (
+                <p className="text-5xl font-black tabular-nums text-white md:text-6xl">
+                  {centerCountdown.n}
+                </p>
+              )}
               <p className="text-[10px] font-extrabold uppercase tracking-[0.32em] text-white/40">
-                Now playing
+                {centerCountdown ? centerCountdown.label : "Now playing"}
               </p>
             </>
           )}
@@ -388,7 +478,7 @@ export default function Game() {
       {/* bottom control bar */}
       {playing && round && (
         <footer className="fixed inset-x-0 bottom-0 z-20 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6 md:pb-4">
-          <div className="mx-auto max-w-4xl">
+          <div className="mx-auto max-w-6xl">
             {round.youGuessing && phase !== "revealed" ? (
               <form
                 onSubmit={handleGuess}
@@ -397,21 +487,19 @@ export default function Game() {
                 <span className="w-full pl-2 text-[10px] font-extrabold uppercase tracking-[0.22em] text-white/40 md:w-auto md:pl-1">
                   {phase === "steal" ? `Steal it · ${stealSecondsLeft ?? 0}s` : `Your turn`}
                 </span>
-                <input
+                <SuggestInput
                   value={title}
-                  onChange={(e) => setTitle(e.target.value)}
+                  onChange={setTitle}
                   placeholder="music name"
-                  aria-label="Music name"
-                  autoComplete="off"
-                  className="min-h-[44px] min-w-0 flex-[1.2] rounded-full border border-white/10 bg-white/[0.06] px-4 text-sm font-bold text-white placeholder:text-white/25 focus:border-white/30 focus:outline-none"
+                  label="Music name"
+                  fetchSuggestions={(q) => fetchSuggest("title", q)}
                 />
-                <input
+                <SuggestInput
                   value={artist}
-                  onChange={(e) => setArtist(e.target.value)}
+                  onChange={setArtist}
                   placeholder="artist name"
-                  aria-label="Artist name"
-                  autoComplete="off"
-                  className="min-h-[44px] min-w-0 flex-[1.2] rounded-full border border-white/10 bg-white/[0.06] px-4 text-sm font-bold text-white placeholder:text-white/25 focus:border-white/30 focus:outline-none"
+                  label="Artist name"
+                  fetchSuggestions={(q) => fetchSuggest("artist", q)}
                 />
                 <input
                   value={year}
@@ -470,7 +558,7 @@ export default function Game() {
                     disabled={stealMut.isPending}
                     className="min-h-[52px] w-full max-w-sm animate-pulse cursor-pointer rounded-full bg-red-500 px-8 text-base font-black uppercase tracking-[0.2em] text-white shadow-[0_10px_36px_rgba(239,68,68,0.4)] transition hover:bg-red-400 active:scale-[0.98] disabled:animate-none disabled:cursor-wait focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
                   >
-                    Steal
+                    {`Steal${passedSecondsLeft !== null ? ` · ${passedSecondsLeft}s` : ""}`}
                   </button>
                 )}
                 {phase === "passed" && !round.youCanSteal && (
@@ -480,7 +568,9 @@ export default function Game() {
                         ? "Passed — waiting for a steal…"
                         : "Waiting for a steal…"}
                     </span>
-                    <span className="text-white/20">·</span>
+                    <span className="text-sm font-black text-red-400 tabular-nums">
+                      {passedSecondsLeft ?? 0}s
+                    </span>
                   </div>
                 )}
                 {phase === "steal" && (
@@ -511,6 +601,52 @@ export default function Game() {
             )}
           </div>
         </footer>
+      )}
+
+      {/* active player's won covers, bottom right */}
+      {playing && activePlayer && activePlayer.covers.length > 0 && (
+        <div className="pointer-events-none fixed right-3 bottom-28 z-10 flex max-w-[60vw] flex-col items-end gap-1.5 md:right-6 md:bottom-24">
+          <span className="text-[10px] font-extrabold uppercase tracking-[0.2em] text-white/35">
+            {activePlayer.name}
+          </span>
+          <div className="flex flex-wrap justify-end gap-1">
+            {activePlayer.covers.map((c, i) => (
+              <img
+                key={i}
+                src={c}
+                alt=""
+                className="h-9 w-9 rounded-lg object-cover shadow-[0_6px_18px_rgba(0,0,0,0.4)] md:h-11 md:w-11"
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* get-ready overlay: unlocks sound on every device before the first song */}
+      {showIntro && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-[#101112]/95 p-6 backdrop-blur-sm">
+          <div className="flex flex-col items-center text-center">
+            <p className="mb-3 text-xs font-extrabold uppercase tracking-[0.32em] text-white/35">
+              {startsIn > 0 ? "Get ready" : "Music is playing"}
+            </p>
+            {startsIn > 0 && (
+              <p className="mb-8 text-[clamp(4rem,20vw,8rem)] leading-none font-black tabular-nums text-white">
+                {startsIn}
+              </p>
+            )}
+            {!unlocked ? (
+              <button
+                type="button"
+                onClick={unlockAudio}
+                className="cursor-pointer rounded-[1.35rem] bg-white px-10 py-5 text-lg font-extrabold text-[#111214] shadow-[0_10px_30px_rgba(0,0,0,0.28)] transition hover:bg-[#f1f1ef] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
+              >
+                Tap to enable sound
+              </button>
+            ) : (
+              <p className="text-sm font-bold text-white/50">Sound is on. The first song starts soon…</p>
+            )}
+          </div>
+        </div>
       )}
 
       {/* winner overlay */}
@@ -555,6 +691,77 @@ export default function Game() {
         </button>
       )}
     </main>
+  );
+}
+
+function SuggestInput({
+  value,
+  onChange,
+  placeholder,
+  label,
+  fetchSuggestions,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  placeholder: string;
+  label: string;
+  fetchSuggestions: (q: string) => Promise<string[]>;
+}) {
+  const [items, setItems] = useState<string[]>([]);
+  const [open, setOpen] = useState(false);
+  const reqRef = useRef(0);
+
+  useEffect(() => {
+    const q = value.trim();
+    if (!open || q.length < 2) {
+      setItems([]);
+      return;
+    }
+    const id = ++reqRef.current;
+    const t = setTimeout(async () => {
+      const res = await fetchSuggestions(q);
+      if (reqRef.current === id) setItems(res);
+    }, 180);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value, open]);
+
+  return (
+    <div className="relative min-w-0 flex-[2.5]">
+      <input
+        value={value}
+        onChange={(e) => {
+          onChange(e.target.value);
+          setOpen(true);
+        }}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setTimeout(() => setOpen(false), 150)}
+        placeholder={placeholder}
+        aria-label={label}
+        autoComplete="off"
+        className="min-h-[44px] w-full min-w-0 rounded-full border border-white/10 bg-white/[0.06] px-4 text-sm font-bold text-white placeholder:text-white/25 focus:border-white/30 focus:outline-none"
+      />
+      {open && items.length > 0 && (
+        <ul className="absolute bottom-full left-0 z-30 mb-2 max-h-56 w-full overflow-y-auto rounded-2xl border border-white/10 bg-[#17181a] p-1 shadow-[0_16px_40px_rgba(0,0,0,0.5)]">
+          {items.map((it) => (
+            <li key={it}>
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  onChange(it);
+                  setOpen(false);
+                  setItems([]);
+                }}
+                className="w-full cursor-pointer truncate rounded-xl px-3 py-2 text-left text-sm font-bold text-white/80 transition hover:bg-white/10 hover:text-white"
+              >
+                {it}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 

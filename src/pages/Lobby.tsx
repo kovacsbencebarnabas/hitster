@@ -1,8 +1,8 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { trpc } from "@/providers/trpc";
 import { clearSession, loadSession } from "@/lib/session";
-import { MAX_PLAYERS, MIN_PLAYERS } from "@contracts/game";
+import { MAX_PLAYERS, MIN_PLAYERS, MIN_PLAYLIST_TRACKS } from "@contracts/game";
 
 const AVATAR_GRADIENTS = [
   "from-sky-400 to-blue-600",
@@ -32,6 +32,11 @@ export default function Lobby() {
   );
   const startMut = trpc.game.start.useMutation();
   const quitMut = trpc.game.quit.useMutation();
+  const setPlaylistMut = trpc.game.setPlaylist.useMutation();
+  const clearPlaylistMut = trpc.game.clearPlaylist.useMutation();
+  const utils = trpc.useUtils();
+  const [playlistUrl, setPlaylistUrl] = useState("");
+  const [playlistError, setPlaylistError] = useState<string | null>(null);
 
   const room = state.data;
 
@@ -70,7 +75,30 @@ export default function Lobby() {
 
   const you = room?.players.find((p) => p.isYou);
   const isHost = you?.isHost ?? false;
-  const canStart = isHost && (room?.players.length ?? 0) >= MIN_PLAYERS;
+  const playlist = room?.playlist ?? null;
+  const playlistReady = !playlist || (playlist.status !== "error" && playlist.matched >= MIN_PLAYLIST_TRACKS);
+  const canStart = isHost && (room?.players.length ?? 0) >= MIN_PLAYERS && playlistReady;
+
+  const handleSetPlaylist = async () => {
+    setPlaylistError(null);
+    try {
+      await setPlaylistMut.mutateAsync({ playerId: session.playerId, url: playlistUrl.trim() });
+      setPlaylistUrl("");
+      await utils.game.state.invalidate();
+    } catch (err) {
+      setPlaylistError(err instanceof Error ? err.message : "Could not load the playlist");
+    }
+  };
+
+  const handleClearPlaylist = async () => {
+    setPlaylistError(null);
+    try {
+      await clearPlaylistMut.mutateAsync({ playerId: session.playerId });
+      await utils.game.state.invalidate();
+    } catch {
+      /* polling shows the real state */
+    }
+  };
 
   const handleStart = async () => {
     try {
@@ -140,6 +168,102 @@ export default function Lobby() {
           </ul>
         </div>
 
+        {/* YouTube playlist */}
+        <div className="mt-4 w-full rounded-[1.6rem] border border-white/10 bg-white/[0.05] p-4">
+          <p className="px-2 pb-3 text-xs font-extrabold uppercase tracking-[0.24em] text-white/40">
+            Music
+          </p>
+
+          {isHost && !playlist && (
+            <div className="flex gap-2">
+              <input
+                value={playlistUrl}
+                onChange={(e) => setPlaylistUrl(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && playlistUrl.trim() && handleSetPlaylist()}
+                placeholder="YouTube playlist link"
+                aria-label="YouTube playlist link"
+                autoComplete="off"
+                className="min-h-[44px] min-w-0 flex-1 rounded-full border border-white/10 bg-white/[0.06] px-4 text-sm font-bold text-white placeholder:text-white/25 focus:border-white/30 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleSetPlaylist}
+                disabled={!playlistUrl.trim() || setPlaylistMut.isPending}
+                className="min-h-[44px] cursor-pointer rounded-full bg-white px-5 text-sm font-extrabold text-[#111214] transition hover:bg-[#f1f1ef] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {setPlaylistMut.isPending ? "Loading…" : "Use"}
+              </button>
+            </div>
+          )}
+
+          {!playlist && (
+            <p className="px-2 pt-1 text-sm font-bold text-white/40">
+              {isHost ? "No playlist: a built-in mix will play." : "Built-in mix will play."}
+            </p>
+          )}
+
+          {playlistError && (
+            <p role="alert" className="px-2 pt-2 text-xs font-bold text-red-300">
+              {playlistError}
+            </p>
+          )}
+
+          {playlist && (
+            <details className="group">
+              <summary className="flex cursor-pointer list-none items-center gap-3 rounded-2xl bg-white/[0.04] px-3 py-2.5">
+                <span className="flex-1 text-sm font-extrabold">
+                  {playlist.status === "loading"
+                    ? `Matching songs… ${playlist.matched}/${playlist.total}`
+                    : `${playlist.matched} of ${playlist.total} songs playable`}
+                  {playlist.matched < MIN_PLAYLIST_TRACKS && playlist.status !== "loading" && (
+                    <span className="ml-2 text-xs font-bold text-red-300">
+                      need at least {MIN_PLAYLIST_TRACKS}
+                    </span>
+                  )}
+                </span>
+                <span aria-hidden="true" className="text-white/40 transition group-open:rotate-180">
+                  ▾
+                </span>
+              </summary>
+              <ul className="mt-2 flex max-h-72 flex-col gap-1 overflow-y-auto pr-1">
+                {playlist.items.map((it, i) => (
+                  <li
+                    key={i}
+                    className={`flex items-center gap-3 rounded-xl bg-white/[0.03] px-2.5 py-2 ${
+                      it.state === "missing" ? "opacity-40" : ""
+                    }`}
+                  >
+                    {it.coverUrl ? (
+                      <img src={it.coverUrl} alt="" className="h-10 w-10 shrink-0 rounded-lg object-cover" />
+                    ) : (
+                      <span
+                        className={`h-10 w-10 shrink-0 rounded-lg bg-white/10 ${
+                          it.state === "pending" ? "animate-pulse" : ""
+                        }`}
+                      />
+                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-extrabold">{it.title}</span>
+                      <span className="block truncate text-xs font-bold text-white/45">
+                        {it.state === "missing" ? "no match, will be skipped" : it.artist}
+                      </span>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {isHost && (
+                <button
+                  type="button"
+                  onClick={handleClearPlaylist}
+                  className="mt-3 cursor-pointer rounded-full border border-white/10 px-4 py-2 text-xs font-extrabold text-white/50 transition hover:border-white/25 hover:text-white"
+                >
+                  Remove playlist
+                </button>
+              )}
+            </details>
+          )}
+        </div>
+
         <div className="mt-8 flex w-full flex-col items-center gap-4">
           {isHost ? (
             <>
@@ -152,6 +276,13 @@ export default function Lobby() {
                 {startMut.isPending ? "Starting…" : "Start the party"}
                 <span aria-hidden="true" className="text-xl">→</span>
               </button>
+              {playlist && !playlistReady && (
+                <p className="text-sm font-bold text-white/35">
+                  {playlist.status === "loading"
+                    ? "Matching playlist songs…"
+                    : `Need at least ${MIN_PLAYLIST_TRACKS} playable songs`}
+                </p>
+              )}
               {(room?.players.length ?? 0) < MIN_PLAYERS && (
                 <p className="text-sm font-bold text-white/35">
                   Waiting for at least {MIN_PLAYERS} players…
