@@ -3,8 +3,8 @@
 export const WIN_SCORE = 5;
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 8;
-export const STEAL_WINDOW_MS = 25_000;
-export const REVEAL_MS = 9_000;
+export const STEAL_WINDOW_MS = 40_000;
+export const REVEAL_MS = 10_000;
 export const NO_SCORE_REVEAL_MS = 6_000;
 export const CODE_LENGTH = 4;
 /** Pause before the very first song so everybody can tap "enable sound". */
@@ -14,15 +14,15 @@ export const MUSIC_MS = 50_000;
 /** The track starts at this fraction of its length (skips intros). */
 export const MUSIC_START_FRACTION = 0.1;
 /** Time to answer after the music phase ended; when it hits zero the turn is passed. */
-export const GUESS_COUNTDOWN_MS = 10_000;
+export const GUESS_COUNTDOWN_MS = 15_000;
 /** Steal window that opens when the answer countdown ran out. */
 export const AUTO_STEAL_MS = 5_000;
 /** Steal window that opens after a pass or a wrong answer. */
 export const PASS_STEAL_MS = 10_000;
 export const MUSIC_FADE_MS = 2_500;
-export const MUSIC_VOLUME = 0.5;
+export const MUSIC_VOLUME = 0.3;
 /** Volume used after the fade, during the countdown. */
-export const QUIET_VOLUME = 0.3;
+export const QUIET_VOLUME = 0.15;
 /** Minimum number of playable (matched) songs a custom playlist needs before the host can start. */
 export const MIN_PLAYLIST_TRACKS = 10;
 
