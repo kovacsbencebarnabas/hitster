@@ -410,7 +410,6 @@ export default function Game() {
               }`}
             >
               <span className="truncate">{p.name}</span>
-              <span className="text-[10px] font-black text-white/35">{p.score}</span>
               {p.isGuesser && playing && (
                 <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-white" />
               )}

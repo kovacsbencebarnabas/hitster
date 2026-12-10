@@ -20,9 +20,9 @@ export const AUTO_STEAL_MS = 5_000;
 /** Steal window that opens after a pass or a wrong answer. */
 export const PASS_STEAL_MS = 10_000;
 export const MUSIC_FADE_MS = 2_500;
-export const MUSIC_VOLUME = 0.2;
+export const MUSIC_VOLUME = 0.5;
 /** Volume used after the fade, during the countdown. */
-export const QUIET_VOLUME = 0.1;
+export const QUIET_VOLUME = 0.3;
 /** Minimum number of playable (matched) songs a custom playlist needs before the host can start. */
 export const MIN_PLAYLIST_TRACKS = 10;
 
