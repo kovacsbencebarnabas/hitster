@@ -39,6 +39,20 @@ export const appRouter = createRouter({
       .input(z.object({ playerId: playerIdSchema }))
       .mutation(({ input }) => game.clearPlaylist(input.playerId)),
 
+    setTrackYear: publicQuery
+      .input(
+        z.object({
+          playerId: playerIdSchema,
+          index: z.number().int().min(0).max(500),
+          year: z.number().int(),
+        }),
+      )
+      .mutation(({ input }) => game.setTrackYear(input.playerId, input.index, input.year)),
+
+    setAudioMode: publicQuery
+      .input(z.object({ playerId: playerIdSchema, mode: z.enum(["preview", "youtube"]) }))
+      .mutation(({ input }) => game.setAudioMode(input.playerId, input.mode)),
+
     suggest: publicQuery
       .input(
         z.object({

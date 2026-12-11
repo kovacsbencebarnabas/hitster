@@ -84,7 +84,9 @@ export function getCatalog(): Promise<TrackInfo[]> {
 }
 
 // ---------------------------------------------------------------------------
-// Lookup of a single song (used to turn YouTube playlist entries into playable tracks)
+// Audio only: finds a 30s iTunes clip for a song we already know (title, artist and year come
+// from YouTube). Strict on purpose: remixes, live versions etc. are rejected, a missing clip is
+// better than the wrong song.
 // ---------------------------------------------------------------------------
 
 function simple(s: string): string {
@@ -98,19 +100,37 @@ function simple(s: string): string {
     .trim();
 }
 
+/** Like simple() but keeps what is inside brackets, to spot "(Radio Edit)" and similar. */
+function plain(s: string): string {
+  return s
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9 ]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const VERSION_WORDS =
+  /\b(remix|live|acoustic|karaoke|instrumental|cover|demo|edit|version|mix|reprise|radio|extended|sped up|slowed|tribute)\b/;
+
+function baseTitle(s: string): string {
+  return simple(s)
+    .replace(/\b(\d{4} )?remaster(ed)?( \d{4})?\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/**
- * Finds the song on iTunes: gives us the 30s preview, the album cover and the release year.
- * Among matching results the earliest release year wins (avoids "Greatest Hits 2012" re-releases).
- */
-export async function findTrack(artist: string, title: string): Promise<TrackInfo | null> {
-  const wantTitle = simple(title);
+export async function findPreviewUrl(artist: string, title: string): Promise<string | null> {
+  const wantTitle = baseTitle(title);
   const wantArtist = simple(cleanArtist(artist));
+  const wantPlain = plain(title);
   if (!wantTitle) return null;
   const url = `https://itunes.apple.com/search?term=${encodeURIComponent(
     `${artist} ${title}`,
-  )}&entity=song&limit=8`;
+  )}&entity=song&limit=15`;
 
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
@@ -121,30 +141,20 @@ export async function findTrack(artist: string, title: string): Promise<TrackInf
       }
       if (!res.ok) return null;
       const data = (await res.json()) as ItunesResponse;
-      const matches = data.results
-        .filter((r) => r.previewUrl && r.artworkUrl100 && r.trackName)
-        .filter((r) => {
-          const t = simple(r.trackName);
-          const a = simple(r.artistName || "");
-          const titleOk = t === wantTitle || t.includes(wantTitle) || wantTitle.includes(t);
-          const artistOk =
-            !wantArtist || a.includes(wantArtist) || wantArtist.includes(a) ||
-            wantArtist.split(" ").some((w) => w.length > 2 && a.includes(w));
-          return titleOk && artistOk;
-        })
-        .map((r) => ({ r, year: new Date(r.releaseDate).getFullYear() }))
-        .filter((m) => Number.isFinite(m.year) && m.year >= 1950 && m.year <= 2030)
-        .sort((x, y) => x.year - y.year);
-      const best = matches[0];
-      if (!best) return null;
-      return {
-        id: String(best.r.trackId),
-        title: best.r.trackName.trim(),
-        artist: cleanArtist(best.r.artistName || artist),
-        year: best.year,
-        coverUrl: best.r.artworkUrl100!.replace("100x100bb", "600x600bb"),
-        previewUrl: best.r.previewUrl!,
-      };
+      for (const r of data.results) {
+        if (!r.previewUrl || !r.trackName) continue;
+        if (baseTitle(r.trackName) !== wantTitle) continue;
+        if (VERSION_WORDS.test(plain(r.trackName)) && !VERSION_WORDS.test(wantPlain)) continue;
+        const a = simple(r.artistName || "");
+        const artistOk =
+          !wantArtist ||
+          a.includes(wantArtist) ||
+          wantArtist.includes(a) ||
+          wantArtist.split(" ").some((w) => w.length > 2 && a.includes(w));
+        if (!artistOk) continue;
+        return r.previewUrl;
+      }
+      return null;
     } catch {
       await sleep(1000);
     }

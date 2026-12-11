@@ -12,6 +12,8 @@ import {
   STEAL_WINDOW_MS,
   MIN_PLAYLIST_TRACKS,
   WIN_SCORE,
+  yearRange,
+  type AudioMode,
   type PlaylistView,
   type RoomStatus,
   type RoundPhase,
@@ -20,21 +22,28 @@ import {
   type TrackInfo,
   type WinReason,
 } from "@contracts/game";
-import { findTrack, getCatalog } from "./itunes";
-import { fetchPlaylist, parsePlaylistId, parseTitle } from "./youtube";
+import { findPreviewUrl, getCatalog } from "./itunes";
+import { findOriginalYear } from "./musicbrainz";
+import { describeTrack, fetchPlaylist, fetchVideoDetails, parsePlaylistId } from "./youtube";
 
 interface PlaylistItemS {
+  videoId: string;
   title: string;
   artist: string;
-  videoId: string;
-  track: TrackInfo | null;
-  state: "pending" | "matched" | "missing";
+  album: string | null;
+  coverUrl: string | null;
+  year: number | null;
+  yearSource: "youtube" | "musicbrainz" | "manual" | null;
+  /** the MusicBrainz lookup for a missing year already ran */
+  yearTried: boolean;
+  /** 30s iTunes clip, only looked up for the "30s clips" playback mode. */
+  previewUrl: string | null;
+  previewDone: boolean;
 }
 
 interface PlaylistS {
   url: string;
-  status: "loading" | "ready" | "error";
-  error: string | null;
+  previewsStarted: boolean;
   items: PlaylistItemS[];
 }
 
@@ -66,6 +75,7 @@ interface Room {
   musicEndsAt: number | null;
   passedEndsAt: number | null;
   playlist: PlaylistS | null;
+  audioMode: AudioMode;
   winner: { id: string; name: string; score: number } | null;
   winReason: WinReason | null;
   createdAt: number;
@@ -145,10 +155,8 @@ export function isCorrectGuess(
   const artistOk = nameMatch(input.artist, track.artist);
   let yearOk = false;
   if (Number.isFinite(input.year)) {
-    if (input.tolerance === "close") yearOk = Math.abs(input.year - track.year) <= 5;
-    else if (input.tolerance === "before")
-      yearOk = input.year <= track.year && track.year - input.year <= 10;
-    else yearOk = input.year >= track.year && input.year - track.year <= 10;
+    const [lo, hi] = yearRange(input.year, input.tolerance);
+    yearOk = track.year >= lo && track.year <= hi;
   }
   return titleOk && artistOk && yearOk;
 }
@@ -175,36 +183,103 @@ function dedupeTracks(list: TrackInfo[]): TrackInfo[] {
   return out;
 }
 
-function playlistTracks(pl: PlaylistS): TrackInfo[] {
-  const seen = new Set<string>();
+/** Songs of the playlist that can be played in the given mode (year known, clip found if needed). */
+function playlistTracks(pl: PlaylistS, mode: AudioMode): TrackInfo[] {
   const out: TrackInfo[] = [];
   for (const it of pl.items) {
-    if (it.track && !seen.has(it.track.id)) {
-      seen.add(it.track.id);
-      out.push(it.track);
-    }
+    if (it.year === null) continue;
+    if (mode === "preview" && !it.previewUrl) continue;
+    out.push({
+      id: it.videoId,
+      title: it.title,
+      artist: it.artist,
+      year: it.year,
+      coverUrl: it.coverUrl ?? "",
+      previewUrl: it.previewUrl ?? "",
+      videoId: it.videoId,
+    });
   }
-  return out;
+  return dedupeTracks(out);
 }
 
-async function resolvePlaylist(room: Room, pl: PlaylistS) {
+/** Background lookup of missing years (music videos have none on YouTube). One request a second. */
+async function resolveYears(room: Room, pl: PlaylistS) {
+  for (const it of pl.items) {
+    if (room.playlist !== pl) return; // replaced or removed meanwhile
+    if (it.year !== null || it.yearTried) continue;
+    const y = await findOriginalYear(it.artist, it.title);
+    it.yearTried = true;
+    if (y !== null && it.year === null) {
+      it.year = y;
+      it.yearSource = "musicbrainz";
+    }
+  }
+}
+
+/** Background lookup of 30s clips (audio only). iTunes allows ~20 requests a minute. */
+async function resolvePreviews(room: Room, pl: PlaylistS) {
+  if (pl.previewsStarted) return;
+  pl.previewsStarted = true;
   let next = 0;
   const worker = async () => {
     while (next < pl.items.length) {
       if (room.playlist !== pl) return; // replaced or removed meanwhile
       const it = pl.items[next++];
-      const track = await findTrack(it.artist, it.title);
-      it.track = track ? { ...track, videoId: it.videoId } : null;
-      it.state = track ? "matched" : "missing";
+      it.previewUrl = await findPreviewUrl(it.artist, it.title);
+      it.previewDone = true;
     }
   };
-  await Promise.all([worker(), worker(), worker()]);
-  if (room.playlist === pl) pl.status = "ready";
+  await Promise.all([worker(), worker()]);
+}
+
+function playlistView(room: Room): PlaylistView | null {
+  const pl = room.playlist;
+  if (!pl) return null;
+  const mode = room.audioMode;
+  const items = pl.items.map((i) => {
+    let state: "pending" | "matched" | "missing" = "matched";
+    let note: string | null = null;
+    if (i.year === null) {
+      if (i.yearTried) {
+        state = "missing";
+        note = "needs a year";
+      } else {
+        state = "pending";
+        note = "looking up the year…";
+      }
+    } else if (mode === "preview") {
+      if (!i.previewDone) state = "pending";
+      else if (!i.previewUrl) {
+        state = "missing";
+        note = "no 30s clip found";
+      }
+    }
+    return {
+      title: i.title,
+      artist: i.artist,
+      album: i.album,
+      coverUrl: i.coverUrl,
+      year: i.year,
+      yearSource: i.yearSource,
+      state,
+      note,
+    };
+  });
+  return {
+    url: pl.url,
+    status: items.some((i) => i.state === "pending") ? "loading" : "ready",
+    error: null,
+    total: items.length,
+    matched: items.filter((i) => i.state === "matched").length,
+    items,
+  };
 }
 
 async function startRound(room: Room) {
   room.roundNumber += 1;
-  const catalog = dedupeTracks(room.playlist ? playlistTracks(room.playlist) : await getCatalog());
+  const catalog = dedupeTracks(
+    room.playlist ? playlistTracks(room.playlist, room.audioMode) : await getCatalog(),
+  );
   const used = new Set(room.usedTrackIds);
   const pool = catalog.filter((t) => !used.has(t.id) && !used.has(trackKey(t)));
   if (pool.length === 0) room.usedTrackIds = []; // every song was played once: start a new cycle
@@ -318,6 +393,7 @@ export async function createRoom(name: string): Promise<{ code: string; playerId
     musicEndsAt: null,
     passedEndsAt: null,
     playlist: null,
+    audioMode: "youtube",
     winner: null,
     winReason: null,
     createdAt: Date.now(),
@@ -348,13 +424,15 @@ export async function startGame(playerId: string): Promise<void> {
   if (room.players.length < MIN_PLAYERS) fail(`Need at least ${MIN_PLAYERS} players to start.`);
   if (room.players.length > MAX_PLAYERS) fail(`Party is full (max ${MAX_PLAYERS} players).`);
   if (room.playlist) {
-    if (room.playlist.status === "error") fail("The playlist could not be loaded. Fix or remove it.");
-    const usable = playlistTracks(room.playlist).length;
+    const usable = playlistTracks(room.playlist, room.audioMode).length;
     if (usable < MIN_PLAYLIST_TRACKS) {
+      const waiting =
+        room.playlist.items.some((i) => i.year === null && !i.yearTried) ||
+        (room.audioMode === "preview" && room.playlist.items.some((i) => !i.previewDone));
       fail(
-        room.playlist.status === "loading"
-          ? "Still matching playlist songs, wait a moment."
-          : `Only ${usable} playable songs found, need at least ${MIN_PLAYLIST_TRACKS}.`,
+        waiting
+          ? "Still looking up the songs, wait a moment."
+          : `Only ${usable} playable songs, need at least ${MIN_PLAYLIST_TRACKS}. Fix the years in the list or switch to Full tracks.`,
       );
     }
   }
@@ -374,8 +452,10 @@ export async function setPlaylist(playerId: string, url: string): Promise<void> 
   if (!id) fail("That does not look like a YouTube playlist link (it needs ?list=...).");
 
   let videos: Awaited<ReturnType<typeof fetchPlaylist>>;
+  let details: Awaited<ReturnType<typeof fetchVideoDetails>>;
   try {
     videos = await fetchPlaylist(id);
+    details = await fetchVideoDetails(videos.map((v) => v.videoId));
   } catch (err) {
     fail(err instanceof Error ? err.message : "Could not load the playlist.");
   }
@@ -383,12 +463,41 @@ export async function setPlaylist(playerId: string, url: string): Promise<void> 
 
   const pl: PlaylistS = {
     url: url.trim(),
-    status: "loading",
-    error: null,
-    items: videos.map((v) => ({ ...parseTitle(v.title, v.channel), videoId: v.videoId, track: null, state: "pending" })),
+    previewsStarted: false,
+    items: videos.map((v) => {
+      const m = describeTrack(v, details.get(v.videoId));
+      return {
+        videoId: v.videoId,
+        title: m.title,
+        artist: m.artist,
+        album: m.album,
+        coverUrl: m.coverUrl,
+        year: m.year,
+        yearSource: m.year !== null ? "youtube" : null,
+        yearTried: m.year !== null,
+        previewUrl: null,
+        previewDone: false,
+      };
+    }),
   };
   room.playlist = pl;
-  void resolvePlaylist(room, pl); // runs in the background, lobby polling shows progress
+  void resolveYears(room, pl);
+  if (room.audioMode === "preview") void resolvePreviews(room, pl);
+}
+
+/** Host fixes (or fills in) the release year of one playlist song. */
+export async function setTrackYear(playerId: string, index: number, year: number): Promise<void> {
+  const room = roomOf(playerId);
+  if (room.hostId !== playerId) fail("Only the host can change the list.");
+  if (room.status !== "lobby") fail("The party already started.");
+  const item = room.playlist?.items[index];
+  if (!item) fail("Song not found.");
+  if (!Number.isInteger(year) || year < 1900 || year > new Date().getFullYear() + 1) {
+    fail("Enter a valid year.");
+  }
+  item.year = year;
+  item.yearSource = "manual";
+  item.yearTried = true;
 }
 
 function compact(s: string): string {
@@ -426,7 +535,9 @@ export async function suggest(
   if (room.status !== "playing") return [];
   const query = compact(q);
   if (query.length < 2) return [];
-  const pool = dedupeTracks(room.playlist ? playlistTracks(room.playlist) : await getCatalog());
+  const pool = dedupeTracks(
+    room.playlist ? playlistTracks(room.playlist, room.audioMode) : await getCatalog(),
+  );
   const best = new Map<string, number>();
   for (const t of pool) {
     const name = field === "title" ? t.title : t.artist;
@@ -441,6 +552,14 @@ export async function suggest(
     .sort((x, y) => y[1] - x[1] || x[0].length - y[0].length)
     .slice(0, 6)
     .map(([name]) => name);
+}
+
+export async function setAudioMode(playerId: string, mode: AudioMode): Promise<void> {
+  const room = roomOf(playerId);
+  if (room.hostId !== playerId) fail("Only the host can change this.");
+  if (room.status !== "lobby") fail("The party already started.");
+  room.audioMode = mode;
+  if (mode === "preview" && room.playlist) void resolvePreviews(room, room.playlist);
 }
 
 export async function clearPlaylist(playerId: string): Promise<void> {
@@ -542,23 +661,8 @@ export async function getState(code: string, playerId: string): Promise<RoomView
 
   const playing = room.status === "playing";
   const guesserId = room.guesserId ?? "";
-  const pl = room.playlist;
   const ready = !(room.startsAt && Date.now() < room.startsAt);
-  const playlist: PlaylistView | null = pl
-    ? {
-        url: pl.url,
-        status: pl.status,
-        error: pl.error,
-        total: pl.items.length,
-        matched: pl.items.filter((i) => i.state === "matched").length,
-        items: pl.items.map((i) => ({
-          title: i.track?.title ?? i.title,
-          artist: i.track?.artist ?? i.artist,
-          coverUrl: i.track?.coverUrl ?? null,
-          state: i.state,
-        })),
-      }
-    : null;
+  const playlist = playlistView(room);
   const isStealHolder = room.phase === "steal" && room.stealHolderId === playerId;
   const youGuessing =
     playing && ((room.phase === "playing" && guesserId === playerId) || isStealHolder);
@@ -588,8 +692,8 @@ export async function getState(code: string, playerId: string): Promise<RoomView
           musicEndsAt: room.musicEndsAt,
           passedEndsAt: room.phase === "passed" ? room.passedEndsAt : null,
           serverNow: Date.now(),
-          previewUrl: ready ? (room.track?.previewUrl ?? null) : null,
-          videoId: ready ? (room.track?.videoId ?? null) : null,
+          previewUrl: ready ? room.track?.previewUrl || null : null,
+          videoId: ready && room.audioMode === "youtube" ? (room.track?.videoId ?? null) : null,
           revealed: room.phase === "revealed" && room.track ? room.track : null,
           scoredBy: room.scoredBy,
           youGuessing,
@@ -597,6 +701,7 @@ export async function getState(code: string, playerId: string): Promise<RoomView
         }
       : null,
     playlist,
+    audioMode: room.audioMode,
     winner: room.winner,
     winReason: room.winReason,
   };

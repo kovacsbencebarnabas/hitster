@@ -9,6 +9,7 @@ import {
   MUSIC_VOLUME,
   QUIET_VOLUME,
   WIN_SCORE,
+  yearRange,
   type Tolerance,
 } from "@contracts/game";
 import Equalizer from "@/components/Equalizer";
@@ -20,7 +21,7 @@ import { createYouTubePlayer, type YtController } from "@/game/youtubePlayer";
 const SILENT_WAV = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
 
 const TOLERANCE_OPTIONS: { value: Tolerance; label: string }[] = [
-  { value: "close", label: "in 5 years" },
+  { value: "close", label: "close" },
   { value: "before", label: "before" },
   { value: "after", label: "after" },
 ];
@@ -62,6 +63,24 @@ export default function Game() {
 
   const room = state.data;
   const round = room && !("notFound" in room && room.notFound) ? room.round : null;
+
+  // keep the browser's media controls / notification neutral, the song must never show up there
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+    const apply = () => {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: "Hitster",
+          artist: "Guess the song",
+        });
+      } catch {
+        /* ignore */
+      }
+    };
+    apply();
+    const t = setInterval(apply, 3000);
+    return () => clearInterval(t);
+  }, []);
 
   // keep our clock in sync with the server so countdowns match on every device
   useEffect(() => {
@@ -343,6 +362,13 @@ export default function Game() {
       ? { n: passedSecondsLeft, label: "Steal it" }
       : null;
   const showIntro = playing && !!round && (!unlocked || startsIn > 0);
+  const formOpen = !!round && round.youGuessing && phase !== "revealed";
+  const yearHint = /^\d{4}$/.test(year)
+    ? (() => {
+        const [lo, hi] = yearRange(parseInt(year, 10), tolerance);
+        return `counts ${lo}–${hi}`;
+      })()
+    : null;
 
   const unlockAudio = () => {
     setUnlocked(true);
@@ -361,10 +387,49 @@ export default function Game() {
   const activeId = phase === "steal" ? round?.stealHolderId : round?.guesserId;
   const activePlayer = room.players.find((p) => p.id === activeId) ?? null;
   const musicOn =
-    playing && !!round?.previewUrl && (phase === "playing" || phase === "passed" || phase === "steal" || phase === "revealed") && !soundBlocked;
+    playing && !!(round?.previewUrl || round?.videoId) && (phase === "playing" || phase === "passed" || phase === "steal" || phase === "revealed") && !soundBlocked;
 
   return (
-    <main className="relative min-h-[100dvh] overflow-hidden bg-[#101112] text-white">
+    <main className="relative flex min-h-[100dvh] flex-col [overflow-x:clip] bg-[#101112] text-white">
+      <style>{`
+        .hs-card{width:9.5rem;height:9.5rem}
+        .hs-q{font-size:4.5rem;line-height:1}
+        .hs-cover{width:1.25rem;height:1.25rem;border-radius:.375rem;object-fit:cover}
+        .hs-mycover{width:1.5rem;height:1.5rem;border-radius:.375rem;object-fit:cover}
+        .hs-aside{position:relative;z-index:10;margin:0 1rem;display:grid;grid-template-columns:1fr 1fr;gap:.375rem .75rem}
+        .hs-row{display:flex;flex-direction:row-reverse;justify-content:flex-end;align-items:center;gap:.5rem;min-height:1.5rem;min-width:0}
+        .hs-covers{display:flex;gap:.125rem}
+        .hs-name{display:flex;align-items:center;gap:.375rem;width:5.25rem;flex-shrink:0;font-size:.75rem;font-weight:800}
+        @media (min-width:640px){
+          .hs-card{width:14rem;height:14rem}
+          .hs-q{font-size:7rem}
+          .hs-cover{width:2.25rem;height:2.25rem;border-radius:.5rem}
+          .hs-mycover{width:2rem;height:2rem}
+          .hs-aside{position:absolute;top:5rem;right:1rem;margin:0;display:flex;flex-direction:column;gap:.75rem}
+          .hs-row{flex-direction:row;justify-content:flex-end;gap:.75rem;min-height:2.25rem}
+          .hs-covers{flex-direction:row-reverse;gap:.25rem}
+          .hs-name{width:7rem;font-size:.875rem}
+        }
+        @media (min-width:768px) and (min-height:600px){
+          .hs-card{width:18rem;height:18rem}
+          .hs-q{font-size:8rem}
+          .hs-cover{width:2.75rem;height:2.75rem}
+          .hs-aside{top:6rem;right:2rem}
+          .hs-row{min-height:2.75rem}
+          .hs-name{width:9rem;font-size:1rem}
+        }
+        @media (min-width:640px) and (max-height:500px){
+          .hs-card{width:7rem;height:7rem;border-radius:1rem}
+          .hs-q{font-size:3.5rem}
+          .hs-cover{width:1.5rem;height:1.5rem;border-radius:.375rem}
+          .hs-mycover{width:1.5rem;height:1.5rem}
+          .hs-aside{top:3rem;right:.75rem;display:grid;grid-auto-flow:column;grid-template-rows:repeat(4,auto);grid-template-columns:none;gap:.25rem 1rem}
+          .hs-row{min-height:1.5rem;gap:.5rem}
+          .hs-covers{gap:.125rem}
+          .hs-name{width:5.5rem;font-size:.75rem}
+        }
+        @media (max-height:500px){ .hs-header{padding:.5rem .75rem !important} }
+      `}</style>
       <div
         aria-hidden="true"
         className="absolute inset-0 bg-[radial-gradient(circle_at_50%_12%,rgba(255,255,255,0.07),transparent_38%)]"
@@ -372,7 +437,7 @@ export default function Game() {
       <AmbientLights colors={ambient.colors} flashKey={ambient.flashKey} />
 
       {/* header */}
-      <header className="relative z-10 flex items-start justify-between gap-4 p-5 md:p-7">
+      <header className="hs-header relative z-10 flex items-start justify-between gap-4 p-3 sm:p-5 md:p-7">
         <div className="flex flex-col gap-2">
           <span className="text-xl font-black tracking-tight text-white">hitster</span>
           {playing && (
@@ -391,24 +456,15 @@ export default function Game() {
       </header>
 
       {/* players */}
-      <aside className="absolute top-20 right-4 z-10 flex flex-col gap-3 md:top-24 md:right-8">
+      <aside className="hs-aside">
         {room.players.map((p) => (
-          <div key={p.id} className="flex min-h-9 items-center justify-end gap-3 md:min-h-11">
-            <div className="flex flex-row-reverse gap-1">
+          <div key={p.id} className="hs-row">
+            <div className="hs-covers">
               {p.covers.map((c, i) => (
-                <img
-                  key={i}
-                  src={c}
-                  alt=""
-                  className="h-9 w-9 rounded-lg object-cover md:h-11 md:w-11"
-                />
+                <img key={i} src={c} alt="" className="hs-cover" />
               ))}
             </div>
-            <span
-              className={`flex w-28 shrink-0 items-center gap-1.5 text-sm font-extrabold md:w-36 md:text-base ${
-                p.isGuesser ? "text-white" : "text-white/70"
-              }`}
-            >
+            <span className={`hs-name ${p.isGuesser ? "text-white" : "text-white/70"}`}>
               <span className="truncate">{p.name}</span>
               {p.isGuesser && playing && (
                 <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-white" />
@@ -419,10 +475,10 @@ export default function Game() {
       </aside>
 
       {/* center stage */}
-      <section className="relative z-10 flex min-h-[calc(100dvh-180px)] flex-col items-center justify-center px-4 pb-44 md:pb-40">
-        <div className="relative h-56 w-56 overflow-hidden rounded-[1.6rem] bg-[#f4f1ee] shadow-[0_20px_60px_rgba(0,0,0,0.45)] transition-all duration-700 md:h-72 md:w-72">
+      <section className="relative z-10 flex flex-1 flex-col items-center justify-center px-4 py-2">
+        <div className="hs-card relative shrink-0 overflow-hidden rounded-[1.4rem] bg-[#f4f1ee] shadow-[0_20px_60px_rgba(0,0,0,0.45)] transition-all duration-700">
           <span
-            className={`absolute inset-0 flex items-center justify-center text-8xl font-black text-[#111214] transition-opacity duration-500 md:text-9xl ${
+            className={`hs-q absolute inset-0 flex items-center justify-center font-black text-[#111214] transition-opacity duration-500 ${
               revealed ? "opacity-0" : "opacity-100"
             }`}
           >
@@ -438,10 +494,10 @@ export default function Game() {
           <style>{`@keyframes hitster-cover { from { opacity: 0; transform: scale(1.06); } to { opacity: 1; transform: scale(1); } }`}</style>
         </div>
 
-        <div className="mt-6 flex flex-col items-center gap-2 text-center">
+        <div className="mt-3 flex flex-col items-center gap-1.5 text-center sm:mt-6 sm:gap-2">
           {revealed ? (
             <>
-              <p className="max-w-md text-2xl font-black tracking-tight text-white md:text-3xl">
+              <p className="max-w-md text-xl font-black tracking-tight text-white sm:text-2xl md:text-3xl">
                 {revealed.title}
               </p>
               <p className="text-base font-bold text-white/60 md:text-lg">
@@ -462,7 +518,7 @@ export default function Game() {
             <>
               <Equalizer playing={musicOn} />
               {centerCountdown && (
-                <p className="text-5xl font-black tabular-nums text-white md:text-6xl">
+                <p className="text-4xl font-black tabular-nums text-white sm:text-5xl md:text-6xl">
                   {centerCountdown.n}
                 </p>
               )}
@@ -476,77 +532,102 @@ export default function Game() {
 
       {/* bottom control bar */}
       {playing && round && (
-        <footer className="fixed inset-x-0 bottom-0 z-20 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6 md:pb-4">
+        <footer className="sticky bottom-0 z-20 mt-auto px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-6 sm:pb-3">
           <div className="mx-auto max-w-6xl">
-            {round.youGuessing && phase !== "revealed" ? (
+            {/* turn label · accepted years · covers of the active player */}
+            <div className="mb-1.5 flex min-h-6 items-center justify-between gap-3 px-1">
+              <span className="text-[10px] font-extrabold uppercase tracking-[0.22em] text-white/40">
+                {formOpen ? (phase === "steal" ? `Steal it · ${stealSecondsLeft ?? 0}s` : "Your turn") : ""}
+              </span>
+              {formOpen && yearHint && (
+                <span className="text-[10px] font-bold tabular-nums text-white/40">{yearHint}</span>
+              )}
+              {activePlayer && activePlayer.covers.length > 0 && (
+                <div className="ml-auto flex items-center gap-1.5">
+                  <span className="max-w-[6rem] truncate text-[10px] font-extrabold uppercase tracking-[0.16em] text-white/35">
+                    {activePlayer.name}
+                  </span>
+                  <div className="flex gap-1">
+                    {activePlayer.covers.map((c, i) => (
+                      <img key={i} src={c} alt="" className="hs-mycover" />
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+            {formOpen ? (
               <form
                 onSubmit={handleGuess}
-                className="flex flex-wrap items-center gap-2 rounded-[1.4rem] border border-white/10 bg-[#17181a]/90 p-3 backdrop-blur-md md:flex-nowrap md:gap-2.5 md:rounded-full md:px-4"
+                className="flex flex-col gap-2 rounded-[1.4rem] border border-white/10 bg-[#17181a]/90 p-2.5 backdrop-blur-md sm:p-3"
               >
-                <span className="w-full pl-2 text-[10px] font-extrabold uppercase tracking-[0.22em] text-white/40 md:w-auto md:pl-1">
-                  {phase === "steal" ? `Steal it · ${stealSecondsLeft ?? 0}s` : `Your turn`}
-                </span>
-                <SuggestInput
-                  value={title}
-                  onChange={setTitle}
-                  placeholder="music name"
-                  label="Music name"
-                  fetchSuggestions={(q) => fetchSuggest("title", q)}
-                />
-                <SuggestInput
-                  value={artist}
-                  onChange={setArtist}
-                  placeholder="artist name"
-                  label="Artist name"
-                  fetchSuggestions={(q) => fetchSuggest("artist", q)}
-                />
-                <input
-                  value={year}
-                  onChange={(e) => setYear(e.target.value.replace(/\D/g, "").slice(0, 4))}
-                  placeholder="release date"
-                  aria-label="Release year"
-                  inputMode="numeric"
-                  autoComplete="off"
-                  className="min-h-[44px] w-24 min-w-0 rounded-full border border-white/10 bg-white/[0.06] px-4 text-center text-sm font-bold text-white placeholder:text-white/25 focus:border-white/30 focus:outline-none md:w-28"
-                />
-                <div
-                  className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.06] p-1"
-                  role="group"
-                  aria-label="Year tolerance"
-                >
-                  {TOLERANCE_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => setTolerance(opt.value)}
-                      aria-pressed={tolerance === opt.value}
-                      className={`min-h-[36px] cursor-pointer rounded-full px-3 text-xs font-extrabold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white ${
-                        tolerance === opt.value
-                          ? "bg-white/90 text-[#111214]"
-                          : "text-white/45 hover:text-white/80"
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <SuggestInput
+                    value={title}
+                    onChange={setTitle}
+                    placeholder="music name"
+                    label="Music name"
+                    fetchSuggestions={(q) => fetchSuggest("title", q)}
+                  />
+                  <SuggestInput
+                    value={artist}
+                    onChange={setArtist}
+                    placeholder="artist name"
+                    label="Artist name"
+                    alignRight
+                    fetchSuggestions={(q) => fetchSuggest("artist", q)}
+                  />
                 </div>
-                <button
-                  type="submit"
-                  disabled={guessMut.isPending}
-                  className="flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full bg-white px-6 text-sm font-extrabold text-[#111214] transition hover:bg-[#f1f1ef] active:scale-[0.97] disabled:cursor-wait disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-                >
-                  send <span aria-hidden="true">↗</span>
-                </button>
-                {phase === "playing" && (
-                  <button
-                    type="button"
-                    onClick={handlePass}
-                    disabled={passMut.isPending}
-                    className="min-h-[44px] cursor-pointer rounded-full px-4 text-xs font-extrabold uppercase tracking-[0.12em] text-white/40 transition hover:text-white/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    value={year}
+                    onChange={(e) => setYear(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                    placeholder="year"
+                    aria-label="Release year"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    className="h-10 w-20 min-w-0 rounded-full border border-white/10 bg-white/[0.06] px-3 text-center text-[16px] font-bold text-white placeholder:text-white/25 focus:border-white/30 focus:outline-none sm:h-11 sm:w-24 sm:text-sm"
+                  />
+                  <div
+                    className="flex items-center gap-0.5 rounded-full border border-white/10 bg-white/[0.06] p-0.5"
+                    role="group"
+                    aria-label="Year tolerance"
                   >
-                    pass
-                  </button>
-                )}
+                    {TOLERANCE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setTolerance(opt.value)}
+                        aria-pressed={tolerance === opt.value}
+                        className={`min-h-[34px] cursor-pointer rounded-full px-3 text-xs font-extrabold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white ${
+                          tolerance === opt.value
+                            ? "bg-white/90 text-[#111214]"
+                            : "text-white/45 hover:text-white/80"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex w-full items-center gap-2 sm:ml-auto sm:w-auto">
+                    <button
+                      type="submit"
+                      disabled={guessMut.isPending}
+                      className="flex h-10 flex-1 cursor-pointer items-center justify-center gap-2 rounded-full bg-white px-6 text-sm font-extrabold text-[#111214] transition hover:bg-[#f1f1ef] active:scale-[0.97] disabled:cursor-wait disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-11 sm:flex-none"
+                    >
+                      send <span aria-hidden="true">↗</span>
+                    </button>
+                    {phase === "playing" && (
+                      <button
+                        type="button"
+                        onClick={handlePass}
+                        disabled={passMut.isPending}
+                        className="h-10 cursor-pointer rounded-full px-4 text-xs font-extrabold uppercase tracking-[0.12em] text-white/40 transition hover:text-white/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white sm:h-11"
+                      >
+                        pass
+                      </button>
+                    )}
+                  </div>
+                </div>
               </form>
             ) : (
               <div className="flex flex-col items-center gap-2">
@@ -555,13 +636,13 @@ export default function Game() {
                     type="button"
                     onClick={handleSteal}
                     disabled={stealMut.isPending}
-                    className="min-h-[52px] w-full max-w-sm animate-pulse cursor-pointer rounded-full bg-red-500 px-8 text-base font-black uppercase tracking-[0.2em] text-white shadow-[0_10px_36px_rgba(239,68,68,0.4)] transition hover:bg-red-400 active:scale-[0.98] disabled:animate-none disabled:cursor-wait focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
+                    className="min-h-[46px] sm:min-h-[52px] w-full max-w-sm animate-pulse cursor-pointer rounded-full bg-red-500 px-8 text-base font-black uppercase tracking-[0.2em] text-white shadow-[0_10px_36px_rgba(239,68,68,0.4)] transition hover:bg-red-400 active:scale-[0.98] disabled:animate-none disabled:cursor-wait focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white"
                   >
                     {`Steal${passedSecondsLeft !== null ? ` · ${passedSecondsLeft}s` : ""}`}
                   </button>
                 )}
                 {phase === "passed" && !round.youCanSteal && (
-                  <div className="flex w-full max-w-sm items-center justify-between rounded-full border border-white/10 bg-white/[0.05] px-6 py-3.5">
+                  <div className="flex w-full max-w-sm items-center justify-between rounded-full border border-white/10 bg-white/[0.05] px-6 py-2.5 sm:py-3.5">
                     <span className="text-xs font-extrabold uppercase tracking-[0.18em] text-white/40">
                       {round.guesserId === session.playerId
                         ? "Passed — waiting for a steal…"
@@ -573,7 +654,7 @@ export default function Game() {
                   </div>
                 )}
                 {phase === "steal" && (
-                  <div className="flex w-full max-w-sm items-center justify-between rounded-full border border-white/10 bg-white/[0.05] px-6 py-3.5">
+                  <div className="flex w-full max-w-sm items-center justify-between rounded-full border border-white/10 bg-white/[0.05] px-6 py-2.5 sm:py-3.5">
                     <span className="text-xs font-extrabold uppercase tracking-[0.18em] text-white/50">
                       {round.stealHolderId === session.playerId
                         ? "You got it — guess above!"
@@ -585,7 +666,7 @@ export default function Game() {
                   </div>
                 )}
                 {phase === "playing" && (
-                  <div className="rounded-full border border-white/10 bg-white/[0.05] px-6 py-3.5">
+                  <div className="rounded-full border border-white/10 bg-white/[0.05] px-6 py-2.5 sm:py-3.5">
                     <span className="text-xs font-extrabold uppercase tracking-[0.18em] text-white/40">
                       {`${guesserName} is guessing…`}
                     </span>
@@ -600,25 +681,6 @@ export default function Game() {
             )}
           </div>
         </footer>
-      )}
-
-      {/* active player's won covers, bottom right */}
-      {playing && activePlayer && activePlayer.covers.length > 0 && (
-        <div className="pointer-events-none fixed right-3 bottom-28 z-10 flex max-w-[60vw] flex-col items-end gap-1.5 md:right-6 md:bottom-24">
-          <span className="text-[10px] font-extrabold uppercase tracking-[0.2em] text-white/35">
-            {activePlayer.name}
-          </span>
-          <div className="flex flex-wrap justify-end gap-1">
-            {activePlayer.covers.map((c, i) => (
-              <img
-                key={i}
-                src={c}
-                alt=""
-                className="h-9 w-9 rounded-lg object-cover shadow-[0_6px_18px_rgba(0,0,0,0.4)] md:h-11 md:w-11"
-              />
-            ))}
-          </div>
-        </div>
       )}
 
       {/* get-ready overlay: unlocks sound on every device before the first song */}
@@ -699,12 +761,14 @@ function SuggestInput({
   placeholder,
   label,
   fetchSuggestions,
+  alignRight = false,
 }: {
   value: string;
   onChange: (v: string) => void;
   placeholder: string;
   label: string;
   fetchSuggestions: (q: string) => Promise<string[]>;
+  alignRight?: boolean;
 }) {
   const [items, setItems] = useState<string[]>([]);
   const [open, setOpen] = useState(false);
@@ -726,7 +790,7 @@ function SuggestInput({
   }, [value, open]);
 
   return (
-    <div className="relative min-w-0 flex-[2.5]">
+    <div className="relative min-w-0 flex-1">
       <input
         value={value}
         onChange={(e) => {
@@ -738,10 +802,14 @@ function SuggestInput({
         placeholder={placeholder}
         aria-label={label}
         autoComplete="off"
-        className="min-h-[44px] w-full min-w-0 rounded-full border border-white/10 bg-white/[0.06] px-4 text-sm font-bold text-white placeholder:text-white/25 focus:border-white/30 focus:outline-none"
+        className="h-10 w-full min-w-0 rounded-full border border-white/10 bg-white/[0.06] px-4 text-[16px] font-bold text-white placeholder:text-white/25 focus:border-white/30 focus:outline-none sm:h-11 sm:text-sm"
       />
       {open && items.length > 0 && (
-        <ul className="absolute bottom-full left-0 z-30 mb-2 max-h-56 w-full overflow-y-auto rounded-2xl border border-white/10 bg-[#17181a] p-1 shadow-[0_16px_40px_rgba(0,0,0,0.5)]">
+        <ul
+          className={`absolute bottom-full z-30 mb-2 max-h-48 w-max min-w-full max-w-[min(92vw,26rem)] overflow-y-auto rounded-2xl border border-white/10 bg-[#17181a] p-1 shadow-[0_16px_40px_rgba(0,0,0,0.5)] ${
+            alignRight ? "right-0" : "left-0"
+          }`}
+        >
           {items.map((it) => (
             <li key={it}>
               <button
@@ -752,7 +820,7 @@ function SuggestInput({
                   setOpen(false);
                   setItems([]);
                 }}
-                className="w-full cursor-pointer truncate rounded-xl px-3 py-2 text-left text-sm font-bold text-white/80 transition hover:bg-white/10 hover:text-white"
+                className="w-full cursor-pointer rounded-xl px-3 py-2 text-left text-sm font-bold break-words text-white/80 transition hover:bg-white/10 hover:text-white"
               >
                 {it}
               </button>

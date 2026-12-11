@@ -34,6 +34,8 @@ export default function Lobby() {
   const quitMut = trpc.game.quit.useMutation();
   const setPlaylistMut = trpc.game.setPlaylist.useMutation();
   const clearPlaylistMut = trpc.game.clearPlaylist.useMutation();
+  const audioModeMut = trpc.game.setAudioMode.useMutation();
+  const setYearMut = trpc.game.setTrackYear.useMutation();
   const utils = trpc.useUtils();
   const [playlistUrl, setPlaylistUrl] = useState("");
   const [playlistError, setPlaylistError] = useState<string | null>(null);
@@ -94,6 +96,27 @@ export default function Lobby() {
     setPlaylistError(null);
     try {
       await clearPlaylistMut.mutateAsync({ playerId: session.playerId });
+      await utils.game.state.invalidate();
+    } catch {
+      /* polling shows the real state */
+    }
+  };
+
+  const handleSetYear = async (index: number, raw: string) => {
+    const year = parseInt(raw.trim(), 10);
+    if (!Number.isInteger(year) || playlist?.items[index]?.year === year) return;
+    setPlaylistError(null);
+    try {
+      await setYearMut.mutateAsync({ playerId: session.playerId, index, year });
+      await utils.game.state.invalidate();
+    } catch (err) {
+      setPlaylistError(err instanceof Error ? err.message : "Could not change the year");
+    }
+  };
+
+  const handleAudioMode = async (mode: "preview" | "youtube") => {
+    try {
+      await audioModeMut.mutateAsync({ playerId: session.playerId, mode });
       await utils.game.state.invalidate();
     } catch {
       /* polling shows the real state */
@@ -208,12 +231,18 @@ export default function Lobby() {
             </p>
           )}
 
-          {playlist && (
+          {playlist && !isHost && (
+            <p className="px-2 pt-1 text-sm font-bold text-white/60">
+              {playlist.matched} songs ready
+            </p>
+          )}
+
+          {playlist && isHost && (
             <details className="group">
               <summary className="flex cursor-pointer list-none items-center gap-3 rounded-2xl bg-white/[0.04] px-3 py-2.5">
                 <span className="flex-1 text-sm font-extrabold">
                   {playlist.status === "loading"
-                    ? `Matching songs… ${playlist.matched}/${playlist.total}`
+                    ? `Looking up songs… ${playlist.matched}/${playlist.total}`
                     : `${playlist.matched} of ${playlist.total} songs playable`}
                   {playlist.matched < MIN_PLAYLIST_TRACKS && playlist.status !== "loading" && (
                     <span className="ml-2 text-xs font-bold text-red-300">
@@ -230,7 +259,7 @@ export default function Lobby() {
                   <li
                     key={i}
                     className={`flex items-center gap-3 rounded-xl bg-white/[0.03] px-2.5 py-2 ${
-                      it.state === "missing" ? "opacity-40" : ""
+                      it.state === "missing" ? "opacity-80" : ""
                     }`}
                   >
                     {it.coverUrl ? (
@@ -245,9 +274,33 @@ export default function Lobby() {
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-sm font-extrabold">{it.title}</span>
                       <span className="block truncate text-xs font-bold text-white/45">
-                        {it.state === "missing" ? "no match, will be skipped" : it.artist}
+                        {it.note ? (
+                          <span className={it.state === "missing" ? "text-red-300" : "text-white/40"}>
+                            {it.note}
+                          </span>
+                        ) : (
+                          <>
+                            {it.artist}
+                            {it.album ? ` · ${it.album}` : ""}
+                            {it.yearSource === "musicbrainz" && (
+                              <span className="text-amber-300/80"> · year from MusicBrainz</span>
+                            )}
+                          </>
+                        )}
                       </span>
                     </span>
+                    <input
+                      key={`${i}-${it.year}`}
+                      defaultValue={it.year ?? ""}
+                      inputMode="numeric"
+                      placeholder="year"
+                      aria-label={`Release year of ${it.title}`}
+                      onBlur={(e) => handleSetYear(i, e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+                      className={`h-9 w-16 shrink-0 rounded-full border bg-white/[0.06] px-2 text-center text-[16px] font-bold text-white placeholder:text-white/25 focus:border-white/40 focus:outline-none sm:text-sm ${
+                        it.year === null ? "border-red-400/60" : "border-white/10"
+                      }`}
+                    />
                   </li>
                 ))}
               </ul>
@@ -261,6 +314,51 @@ export default function Lobby() {
                 </button>
               )}
             </details>
+          )}
+
+          {playlist && (
+            <div className="mt-3 px-1">
+              <p className="mb-2 text-[10px] font-extrabold uppercase tracking-[0.2em] text-white/35">
+                Playback
+              </p>
+              {isHost ? (
+                <div
+                  className="flex gap-1 rounded-full border border-white/10 bg-white/[0.06] p-1"
+                  role="group"
+                  aria-label="Playback mode"
+                >
+                  {(
+                    [
+                      ["preview", "30s clips"],
+                      ["youtube", "Full tracks"],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => handleAudioMode(mode)}
+                      aria-pressed={room?.audioMode === mode}
+                      className={`min-h-[36px] flex-1 cursor-pointer rounded-full px-3 text-xs font-extrabold transition ${
+                        room?.audioMode === mode
+                          ? "bg-white/90 text-[#111214]"
+                          : "text-white/45 hover:text-white/80"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-sm font-extrabold text-white/70">
+                  {room?.audioMode === "youtube" ? "Full tracks" : "30s clips"}
+                </p>
+              )}
+              <p className="mt-2 text-xs font-bold text-white/35">
+                {room?.audioMode === "youtube"
+                  ? "Plays the exact YouTube version, every song works. Some devices may show the song title in the notification bar."
+                  : "Plays a 30s clip on a loop, the title never shows up. Only songs with a clip found are used."}
+              </p>
+            </div>
           )}
         </div>
 
@@ -279,7 +377,7 @@ export default function Lobby() {
               {playlist && !playlistReady && (
                 <p className="text-sm font-bold text-white/35">
                   {playlist.status === "loading"
-                    ? "Matching playlist songs…"
+                    ? "Looking up the songs…"
                     : `Need at least ${MIN_PLAYLIST_TRACKS} playable songs`}
                 </p>
               )}
